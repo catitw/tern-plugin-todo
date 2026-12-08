@@ -1,0 +1,11 @@
+# Generated per Tern version via `tern plugin types .`
+tern.d.luau
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

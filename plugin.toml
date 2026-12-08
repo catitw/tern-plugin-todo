@@ -1,0 +1,15 @@
+schema = 1
+id = "todo"
+name = "TODO"
+version = "0.2.0"
+description = "Per-tab TODO lists with Markdown detail, image lightbox & clipboard bridge, chronological All-Tabs view, and logical-delete archive."
+icon = "list-checks"
+host = "src/host.luau"
+window = "src/window.luau"
+styles = ["styles/todo.css"]
+
+[[blocks]]
+id = "panel"
+title = "TODO"
+icon = "list-checks"
+palette = true
