@@ -119,8 +119,8 @@ type ClipReq = {
 }
 
 local MAX_UNDO = 64
-local COPY_CHUNK_CHARS = 16384
-local CLIP_ACK_TIMEOUT_MS = 450
+local COPY_CHUNK_CHARS = 12288
+local CLIP_ACK_TIMEOUT_MS = 1200
 local CLIP_REQ_TIMEOUT_MS = 25000
 
 local open_panels: { [number]: PanelState } = {}
@@ -875,6 +875,28 @@ local function clip_window_opts(req: ClipReq): { window: string? }?
 	return nil
 end
 
+local function reset_clip_timeout(req: ClipReq)
+	if req.timeout_timer then
+		req.timeout_timer:cancel()
+	end
+	local req_id = req.req_id
+	local is_copy = req.kind == "copy"
+	req.timeout_timer = tern.timer(CLIP_REQ_TIMEOUT_MS, function()
+		local r = clip_reqs[req_id]
+		if r then
+			cleanup_clip_req(req_id)
+			local st = open_panels[r.pane]
+			if st and not st.stopped then
+				if is_copy then
+					st.cx:toast("error", "复制图片超时", "远程剪贴板写入未完成")
+				else
+					st.cx:toast("error", "粘贴图片超时", "剪贴板传输未在规定时间内完成")
+				end
+			end
+		end
+	end)
+end
+
 local function apply_pasted_image(req: ClipReq, bytes: string, file_name: string?, from_fallback: boolean)
 	local st = open_panels[req.pane]
 	if not st or st.stopped then
@@ -963,18 +985,9 @@ local function start_paste_image(
 	}
 	clip_reqs[req_id] = req
 
-	req.timeout_timer = tern.timer(CLIP_REQ_TIMEOUT_MS, function()
-		local r = clip_reqs[req_id]
-		if r then
-			cleanup_clip_req(req_id)
-			local st = open_panels[r.pane]
-			if st and not st.stopped then
-				st.cx:toast("error", "粘贴图片超时", "剪贴板传输未在规定时间内完成")
-			end
-		end
-	end)
+	reset_clip_timeout(req)
 
-	-- If no desktop `window.luau` ACKs within 450 ms (e.g. Web/iOS client), fallback to host clipboard.
+	-- If no desktop `window.luau` ACKs within CLIP_ACK_TIMEOUT_MS (e.g. Web/iOS client), fallback to host clipboard.
 	req.ack_timer = tern.timer(CLIP_ACK_TIMEOUT_MS, function()
 		local r = clip_reqs[req_id]
 		if not r or r.acked then
@@ -998,7 +1011,8 @@ local function start_paste_image(
 		end)
 	end)
 
-	state.cx:open("todo://clip/paste/" .. req_id, clip_window_opts(req))
+	-- Called directly inside event/key: nil opts routes strictly to the sending window connection.
+	state.cx:open("todo://clip/paste/" .. req_id)
 end
 
 local function start_copy_image(state: PanelState, img: TodoImage, ev_window: string?)
@@ -1031,16 +1045,7 @@ local function start_copy_image(state: PanelState, img: TodoImage, ev_window: st
 	}
 	clip_reqs[req_id] = req
 
-	req.timeout_timer = tern.timer(CLIP_REQ_TIMEOUT_MS, function()
-		local r = clip_reqs[req_id]
-		if r then
-			cleanup_clip_req(req_id)
-			local st = open_panels[r.pane]
-			if st and not st.stopped then
-				st.cx:toast("error", "复制图片超时", "远程剪贴板写入未完成")
-			end
-		end
-	end)
+	reset_clip_timeout(req)
 
 	req.ack_timer = tern.timer(CLIP_ACK_TIMEOUT_MS, function()
 		local r = clip_reqs[req_id]
@@ -1054,7 +1059,8 @@ local function start_copy_image(state: PanelState, img: TodoImage, ev_window: st
 		end
 	end)
 
-	state.cx:open(string.format("todo://clip/copy/%s/%s/%s", req_id, img.hash, img.ext), clip_window_opts(req))
+	-- Called directly inside event/key: nil opts routes strictly to the sending window connection.
+	state.cx:open(string.format("todo://clip/copy/%s/%s/%s", req_id, img.hash, img.ext))
 end
 
 local function stream_copy_chunks_to_window(req: ClipReq)
@@ -1069,7 +1075,7 @@ local function stream_copy_chunks_to_window(req: ClipReq)
 		if st and not st.stopped then
 			st.cx:toast("error", "复制图片失败", err or "无法读取原图")
 		end
-		req.cx:open("todo://clip/copy_abort/" .. req.req_id, clip_window_opts(req))
+		req.cx:open("todo://clip/copy_abort/" .. req.req_id)
 		cleanup_clip_req(req.req_id)
 		return
 	end
@@ -1078,7 +1084,7 @@ local function stream_copy_chunks_to_window(req: ClipReq)
 	local total = math.max(1, math.ceil(#b64 / COPY_CHUNK_CHARS))
 	local idx = 1
 
-	local function send_next()
+	local function send_next(from_event: boolean)
 		local cur = clip_reqs[req.req_id]
 		if not cur then
 			return
@@ -1088,24 +1094,25 @@ local function stream_copy_chunks_to_window(req: ClipReq)
 			cleanup_clip_req(req.req_id)
 			return
 		end
+		reset_clip_timeout(cur)
 		local start_pos = (idx - 1) * COPY_CHUNK_CHARS + 1
 		local chunk = string.sub(b64, start_pos, start_pos + COPY_CHUNK_CHARS - 1)
-		st.cx:open(
-			string.format("todo://clip/chunk/%s/%d/%d/%s", cur.req_id, idx, total, chunk),
-			clip_window_opts(cur)
-		)
+		local opts = if from_event then nil else clip_window_opts(cur)
+		st.cx:open(string.format("todo://clip/chunk/%s/%d/%d/%s", cur.req_id, idx, total, chunk), opts)
 		idx += 1
 		if idx <= total then
-			cur.stream_timer = tern.timer(4, send_next)
+			cur.stream_timer = tern.timer(4, function()
+				send_next(false)
+			end)
 		else
 			cur.stream_timer = nil
 		end
 	end
 
-	send_next()
+	send_next(true)
 end
 
-local function handle_clip_bridge_action(state: PanelState, act: string, val: any): boolean
+local function handle_clip_bridge_action(state: PanelState, act: string, val: any, ev_window: string?): boolean
 	if type(val) ~= "table" or type(val.req_id) ~= "string" then
 		return false
 	end
@@ -1115,13 +1122,15 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 	if act == "clip_ack" then
 		if req then
 			req.acked = true
-			if type(val.window_key) == "string" then
-				req.window_key = val.window_key
+			-- Always trust THIS host daemon's `ev.window`, never the remote window's local `cx:window_key()`.
+			if type(ev_window) == "string" then
+				req.window_key = ev_window
 			end
 			if req.ack_timer then
 				req.ack_timer:cancel()
 				req.ack_timer = nil
 			end
+			reset_clip_timeout(req)
 		end
 		return true
 	elseif act == "clip_paste_err" then
@@ -1135,6 +1144,14 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 		if not req then
 			return true
 		end
+		req.acked = true
+		if type(ev_window) == "string" then
+			req.window_key = ev_window
+		end
+		if req.ack_timer then
+			req.ack_timer:cancel()
+			req.ack_timer = nil
+		end
 		local tmp_path = if type(val.path) == "string" then val.path else nil
 		local fname = if type(val.name) == "string" and val.name ~= "" then val.name else nil
 		req.file_name = fname
@@ -1143,7 +1160,7 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 		if tmp_path and tern.fs.exists(tmp_path) then
 			local ok_r, bytes_or_err = pcall(tern.fs.read, tmp_path, store.MAX_IMAGE_BYTES)
 			pcall(tern.fs.remove, tmp_path)
-			state.cx:open("todo://clip/paste_done/" .. req_id, clip_window_opts(req))
+			state.cx:open("todo://clip/paste_done/" .. req_id)
 			cleanup_clip_req(req_id)
 			if not ok_r or type(bytes_or_err) ~= "string" or #bytes_or_err == 0 then
 				local err_s = if type(bytes_or_err) == "string" then bytes_or_err else "读取图片失败"
@@ -1157,10 +1174,11 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 			return true
 		end
 
-		-- Remote desktop B path: ask window to stream base64 chunks back over pane events.
+		-- Remote desktop B path: ask the exact sending window to stream base64 chunks back over pane events.
 		req.chunks = {}
 		req.received_chunks = 0
-		state.cx:open("todo://clip/paste_stream/" .. req_id, clip_window_opts(req))
+		reset_clip_timeout(req)
+		state.cx:open("todo://clip/paste_stream/" .. req_id)
 		return true
 	elseif act == "clip_paste_chunk" then
 		if not req then
@@ -1177,6 +1195,7 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 		if type(val.name) == "string" and val.name ~= "" then
 			req.file_name = val.name
 		end
+		reset_clip_timeout(req)
 		local chunks = req.chunks or {}
 		req.chunks = chunks
 		req.total_chunks = total_n
@@ -1208,13 +1227,14 @@ local function handle_clip_bridge_action(state: PanelState, act: string, val: an
 	elseif act == "clip_copy_need_chunks" then
 		if req then
 			req.acked = true
-			if type(val.window_key) == "string" then
-				req.window_key = val.window_key
+			if type(ev_window) == "string" then
+				req.window_key = ev_window
 			end
 			if req.ack_timer then
 				req.ack_timer:cancel()
 				req.ack_timer = nil
 			end
+			reset_clip_timeout(req)
 			stream_copy_chunks_to_window(req)
 		end
 		return true
@@ -3426,7 +3446,7 @@ local panel_def: BlockDef<PanelState> = {
 
 		-- Window <-> Host clipboard bridge responses
 		if type(act) == "string" and string.sub(act, 1, 5) == "clip_" then
-			if handle_clip_bridge_action(state, act, val) then
+			if handle_clip_bridge_action(state, act, val, ev.window) then
 				return
 			end
 		end

@@ -439,7 +439,8 @@ function store.save_image_bytes(bytes: string, name: string?): (TodoImage?, stri
 		return nil, "图片超过 12 MiB 上限"
 	end
 
-	local hash = sha256.hex(bytes)
+	local native_sha256 = (tern :: any).sha256
+	local hash = if type(native_sha256) == "function" then native_sha256(bytes) else sha256.hex(bytes)
 	local dir = store.images_dir()
 	local ok_dir, dir_err = pcall(tern.fs.mkdir, dir)
 	if not ok_dir then

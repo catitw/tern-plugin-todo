@@ -13,7 +13,7 @@ local CHORD_TOGGLE = if IS_MAC then "cmd+alt+t" else "ctrl+alt+t"
 local CHORD_ALL = if IS_MAC then "cmd+alt+a" else "ctrl+alt+a"
 local CHORD_ADD = if IS_MAC then "cmd+alt+n" else "ctrl+alt+n"
 
-local PASTE_CHUNK_CHARS = 49152 -- 48 KiB base64 chunks from remote desktop B -> host A
+local PASTE_CHUNK_CHARS = 32768 -- 32 KiB base64 chunks from remote desktop B -> host A
 local BRIDGE_CLEANUP_MS = 30000
 
 type PendingPaste = {
@@ -21,6 +21,7 @@ type PendingPaste = {
 	pane: number,
 	path: string,
 	name: string?,
+	streaming: boolean,
 	timer: TimerHandle?,
 	stream_timer: TimerHandle?,
 }
@@ -80,17 +81,45 @@ local function cleanup_pending_copy(req_id: string)
 	end
 end
 
-local function send_pane_action(cx: WindowCx?, pane: number, act: string, value: any)
+local function send_pane_action(cx: WindowCx?, pane: number, act: string, value: any): (boolean, string?)
 	if not cx then
-		return
+		return false, "no window cx"
 	end
-	pcall(function()
+	local ok, err = pcall(function()
 		cx.session:event(pane, {
 			ev = "action",
 			id = "main",
 			act = act,
 			value = value,
 		})
+	end)
+	if not ok then
+		local err_s = tostring(err)
+		if string.sub(act, 1, 5) == "clip_" then
+			tern.log.warn(string.format("todo clip send_pane_action(%s, pane=%s) failed: %s", act, tostring(pane), err_s))
+		end
+		return false, err_s
+	end
+	return true, nil
+end
+
+local function reset_pending_paste_timer(entry: PendingPaste)
+	if entry.timer then
+		entry.timer:cancel()
+	end
+	local req_id = entry.req_id
+	entry.timer = tern.timer(BRIDGE_CLEANUP_MS, function()
+		cleanup_pending_paste(req_id, true)
+	end)
+end
+
+local function reset_pending_copy_timer(entry: PendingCopy)
+	if entry.timer then
+		entry.timer:cancel()
+	end
+	local req_id = entry.req_id
+	entry.timer = tern.timer(BRIDGE_CLEANUP_MS, function()
+		cleanup_pending_copy(req_id)
 	end)
 end
 
@@ -214,25 +243,19 @@ local function sync_tabs(cx: WindowCx, force_panel_refresh: boolean?, skip_pane_
 	for _, p in panes do
 		if p.block == store.BLOCK_KIND and not p.parked then
 			seen_panels[p.pane] = true
+			if p.exited ~= nil then
+				continue
+			end
 			local tid = next_pane_map[p.pane]
 			if tid then
 				local tk = store.tab_key(tid)
 				if known_panel_tabs[p.pane] ~= tk then
 					known_panel_tabs[p.pane] = tk
 					if not skip_pane_events then
-						cx.session:event(p.pane, {
-							ev = "action",
-							id = "main",
-							act = "sync_pane",
-							value = { tab_key = tk },
-						})
+						send_pane_action(cx, p.pane, "sync_pane", { tab_key = tk })
 					end
 				elseif not skip_pane_events and (tabs_changed or force_panel_refresh) then
-					cx.session:event(p.pane, {
-						ev = "action",
-						id = "main",
-						act = "refresh",
-					})
+					send_pane_action(cx, p.pane, "refresh", nil)
 				end
 			end
 		end
@@ -530,6 +553,10 @@ tern.command({
 -- ============================================================================
 
 local function start_paste_stream_to_host(entry: PendingPaste, cx: WindowCx)
+	if entry.streaming then
+		return
+	end
+	entry.streaming = true
 	local ok_r, bytes_or_err = pcall(tern.fs.read, entry.path, store.MAX_IMAGE_BYTES)
 	pcall(tern.fs.remove, entry.path)
 	entry.path = ""
@@ -557,15 +584,26 @@ local function start_paste_stream_to_host(entry: PendingPaste, cx: WindowCx)
 		if not cur then
 			return
 		end
+		reset_pending_paste_timer(cur)
 		local start_pos = (idx - 1) * PASTE_CHUNK_CHARS + 1
 		local chunk = string.sub(b64, start_pos, start_pos + PASTE_CHUNK_CHARS - 1)
-		send_pane_action(next_cx, pane, "clip_paste_chunk", {
+		local ok_send, send_err = send_pane_action(next_cx, pane, "clip_paste_chunk", {
 			req_id = req_id,
 			seq = idx,
 			total = total,
 			data = chunk,
 			name = if idx == 1 then fname else nil,
 		})
+		if not ok_send then
+			cleanup_pending_paste(req_id, false)
+			if next_cx then
+				send_pane_action(next_cx, pane, "clip_paste_err", {
+					req_id = req_id,
+					error = "发送图片分片失败：" .. tostring(send_err or "unknown"),
+				})
+			end
+			return
+		end
 		idx += 1
 		if idx <= total then
 			cur.stream_timer = tern.timer(4, send_next)
@@ -608,7 +646,6 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		local target_pane = link.pane
 		send_pane_action(cx, target_pane, "clip_ack", {
 			req_id = paste_req,
-			window_key = cx:window_key(),
 		})
 		clipboard.capture_image(function(tmp_path: string?, file_name: string?, err: string?, next_cx: WindowCx?)
 			local active_cx = next_cx or cx
@@ -624,12 +661,11 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				pane = target_pane,
 				path = tmp_path,
 				name = file_name,
+				streaming = false,
 				timer = nil,
 				stream_timer = nil,
 			}
-			entry.timer = tern.timer(BRIDGE_CLEANUP_MS, function()
-				cleanup_pending_paste(paste_req, true)
-			end)
+			reset_pending_paste_timer(entry)
 			pending_pastes[paste_req] = entry
 			send_pane_action(active_cx, target_pane, "clip_paste_ready", {
 				req_id = paste_req,
@@ -664,7 +700,6 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		local target_pane = link.pane
 		send_pane_action(cx, target_pane, "clip_ack", {
 			req_id = copy_req,
-			window_key = cx:window_key(),
 		})
 		local mime = clipboard.mime_from_ext(copy_ext)
 		local local_path = store.image_path_for(copy_hash, copy_ext)
@@ -697,13 +732,10 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 				received = 0,
 				timer = nil,
 			}
-			entry.timer = tern.timer(BRIDGE_CLEANUP_MS, function()
-				cleanup_pending_copy(copy_req)
-			end)
+			reset_pending_copy_timer(entry)
 			pending_copies[copy_req] = entry
 			send_pane_action(cx, target_pane, "clip_copy_need_chunks", {
 				req_id = copy_req,
-				window_key = cx:window_key(),
 			})
 		end
 		return { handled = true }
@@ -725,6 +757,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			send_pane_action(cx, pane, "clip_copy_err", { req_id = chunk_req, error = "收到无效的图片分片" })
 			return { handled = true }
 		end
+		reset_pending_copy_timer(entry)
 		entry.total = total
 		if entry.chunks[idx] == nil then
 			entry.chunks[idx] = b64_part
