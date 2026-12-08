@@ -1312,12 +1312,28 @@ function store.archive_tab_group(tab_key: string): number
 	return #items
 end
 
-function store.move_item(tab_key: string, item_id: string, delta: number): boolean
+function store.move_item(tab_key: string, item_id: string, delta: number, same_done_only: boolean?): boolean
 	local items = store.get_items(tab_key)
 	for i, item in items do
 		if item.id == item_id then
-			local target = math.clamp(i + delta, 1, #items)
-			if target == i then
+			local target: number? = nil
+			if same_done_only then
+				local step = if delta < 0 then -1 else 1
+				local j = i + step
+				while j >= 1 and j <= #items do
+					if items[j].done == item.done then
+						target = j
+						break
+					end
+					j += step
+				end
+			else
+				local clamped = math.clamp(i + delta, 1, #items)
+				if clamped ~= i then
+					target = clamped
+				end
+			end
+			if not target or target == i then
 				return false
 			end
 			table.remove(items, i)
@@ -1498,8 +1514,70 @@ function store.overview(current_tab_key: string?, include_empty_open: boolean?):
 	}
 end
 
--- Flattens all active items across tabs sorted strictly by creation order `(created_at, seq, id)`.
-function store.flat_items_by_created(overview: OverviewStats, order: "asc" | "desc"): { FlatTodoEntry }
+-- Returns a sorted copy of `items` according to `mode` ("manual" | "created_desc" | "created_asc")
+-- and optional `pin_pending` (uncompleted tasks pinned above completed tasks).
+function store.sort_items(
+	items: { TodoItem },
+	mode: "manual" | "created_desc" | "created_asc",
+	pin_pending: boolean?
+): { TodoItem }
+	local n = #items
+	local out: { TodoItem } = table.create(n)
+	if n == 0 then
+		return out
+	end
+	local pin = pin_pending == true
+	if mode == "manual" and not pin then
+		for i, item in items do
+			out[i] = item
+		end
+		return out
+	end
+
+	local orig_idx: { [TodoItem]: number } = {}
+	for i, item in items do
+		out[i] = item
+		orig_idx[item] = i
+	end
+
+	local asc = mode == "created_asc"
+	table.sort(out, function(a: TodoItem, b: TodoItem): boolean
+		if pin and a.done ~= b.done then
+			return not a.done
+		end
+		if mode == "manual" then
+			return (orig_idx[a] or 0) < (orig_idx[b] or 0)
+		end
+		if a.created_at ~= b.created_at then
+			if asc then
+				return a.created_at < b.created_at
+			else
+				return a.created_at > b.created_at
+			end
+		end
+		if a.seq ~= b.seq then
+			if asc then
+				return a.seq < b.seq
+			else
+				return a.seq > b.seq
+			end
+		end
+		if asc then
+			return a.id < b.id
+		else
+			return a.id > b.id
+		end
+	end)
+	return out
+end
+
+-- Flattens all active items across tabs sorted strictly by creation order `(created_at, seq, id)`,
+-- optionally pinning uncompleted tasks above completed tasks (`pin_pending = true`).
+function store.flat_items_by_created(
+	overview: OverviewStats,
+	order: "asc" | "desc",
+	pin_pending: boolean?
+): { FlatTodoEntry }
 	local out: { FlatTodoEntry } = {}
 	for _, grp in overview.groups do
 		local tab_id = if grp.meta then grp.meta.tab_id else store.parse_tab_id(grp.key)
@@ -1516,7 +1594,11 @@ function store.flat_items_by_created(overview: OverviewStats, order: "asc" | "de
 		end
 	end
 	local asc = order == "asc"
+	local pin = pin_pending == true
 	table.sort(out, function(a: FlatTodoEntry, b: FlatTodoEntry): boolean
+		if pin and a.item.done ~= b.item.done then
+			return not a.item.done
+		end
 		if a.item.created_at ~= b.item.created_at then
 			if asc then
 				return a.item.created_at < b.item.created_at

@@ -22,6 +22,7 @@ end
 
 type ViewMode = "tab" | "all" | "archive"
 type FilterMode = "all" | "pending" | "done"
+type TabSortMode = "manual" | "created_desc" | "created_asc"
 type AllSortMode = "grouped" | "created_desc" | "created_asc"
 type Priority = store.Priority
 type TodoImage = store.TodoImage
@@ -84,7 +85,9 @@ type PanelState = {
 	composer_tab_key: string?,
 	view_mode: ViewMode,
 	filter: FilterMode,
+	tab_sort: TabSortMode,
 	all_sort: AllSortMode,
+	pin_pending: boolean,
 	selected_ref: string?,
 	focus_id: string?,
 	draft_buf: TextBuf,
@@ -546,7 +549,8 @@ local function collect_visible(state: PanelState): { VisibleItem }
 		local meta = store.get_tab_meta(state.tab_key)
 		local tab_id = if meta then meta.tab_id else store.parse_tab_id(state.tab_key)
 		local is_open = if meta then meta.open else true
-		for _, item in store.get_items(state.tab_key) do
+		local ordered = store.sort_items(store.get_items(state.tab_key), state.tab_sort, state.pin_pending)
+		for _, item in ordered do
 			if item_matches_filter(item, state.filter) then
 				out[#out + 1] = {
 					ref = make_ref(state.tab_key, item.id),
@@ -563,7 +567,8 @@ local function collect_visible(state: PanelState): { VisibleItem }
 		if state.all_sort == "grouped" then
 			for _, grp in ov.groups do
 				local tab_id = if grp.meta then grp.meta.tab_id else store.parse_tab_id(grp.key)
-				for _, item in grp.items do
+				local ordered = store.sort_items(grp.items, "manual", state.pin_pending)
+				for _, item in ordered do
 					if item_matches_filter(item, state.filter) then
 						out[#out + 1] = {
 							ref = make_ref(grp.key, item.id),
@@ -578,7 +583,7 @@ local function collect_visible(state: PanelState): { VisibleItem }
 			end
 		else
 			local order: "asc" | "desc" = if state.all_sort == "created_asc" then "asc" else "desc"
-			for _, entry in store.flat_items_by_created(ov, order) do
+			for _, entry in store.flat_items_by_created(ov, order, state.pin_pending) do
 				if item_matches_filter(entry.item, state.filter) then
 					out[#out + 1] = {
 						ref = make_ref(entry.tab_key, entry.item.id),
@@ -1239,6 +1244,125 @@ end
 -- View Builders
 -- ============================================================================
 
+local HOVERCARD_MAX_LINES = 14
+local HOVERCARD_MAX_CHARS = 800
+local HOVERCARD_LONG_TITLE_UNITS = 34
+
+local function should_show_hovercard(title: string, detail: string?, img_count: number): boolean
+	if detail and detail ~= "" then
+		return true
+	end
+	if img_count > 0 then
+		return true
+	end
+	if utf16.len(title) >= HOVERCARD_LONG_TITLE_UNITS or #title >= 72 then
+		return true
+	end
+	return false
+end
+
+local function truncate_markdown_preview(md: string, max_chars: number, max_lines: number): (string, boolean)
+	local lines: { string } = {}
+	local total_chars = 0
+	local truncated = false
+	local fence_open = false
+	local pos = 1
+	local n = #md
+
+	while pos <= n do
+		local nl = string.find(md, "\n", pos, true)
+		local line = if nl then string.sub(md, pos, nl - 1) else string.sub(md, pos)
+		if #lines >= max_lines then
+			truncated = true
+			break
+		end
+		local line_chars = utf8.len(line) or #line
+		if total_chars + line_chars > max_chars then
+			local remain = max_chars - total_chars
+			if remain > 16 then
+				lines[#lines + 1] = short_preview(line, remain)
+			end
+			truncated = true
+			break
+		end
+		if string.match(line, "^%s*```") then
+			fence_open = not fence_open
+		end
+		lines[#lines + 1] = line
+		total_chars += line_chars + 1
+		if not nl then
+			break
+		end
+		pos = nl + 1
+	end
+
+	local out = table.concat(lines, "\n")
+	if fence_open then
+		out ..= "\n```"
+	end
+	return out, truncated
+end
+
+local function build_item_hovercard(
+	title: string,
+	detail: string?,
+	img_count: number,
+	done: boolean,
+	priority: Priority,
+	created_at: number,
+	extra_meta: string?
+): Node?
+	if not should_show_hovercard(title, detail, img_count) then
+		return nil
+	end
+	local safe_title = string.gsub(title, "[\r\n]+", " ")
+	local blocks: { string } = { "### " .. safe_title }
+
+	local meta: { string } = {}
+	meta[#meta + 1] = if done then "已完成" else "待办"
+	if not done then
+		if priority == "high" then
+			meta[#meta + 1] = "紧急"
+		elseif priority == "low" then
+			meta[#meta + 1] = "低优先级"
+		end
+	end
+	if created_at > 0 then
+		meta[#meta + 1] = "创建于 " .. format_full_time(created_at)
+	end
+	if extra_meta and extra_meta ~= "" then
+		meta[#meta + 1] = extra_meta
+	end
+	if img_count > 0 then
+		meta[#meta + 1] = string.format("含 %d 张图片（点击打开灯箱查看）", img_count)
+	end
+	blocks[#blocks + 1] = "> " .. table.concat(meta, " · ")
+
+	if detail and detail ~= "" then
+		local body, was_cut = truncate_markdown_preview(detail, HOVERCARD_MAX_CHARS, HOVERCARD_MAX_LINES)
+		if body ~= "" then
+			blocks[#blocks + 1] = body
+		end
+		if was_cut then
+			blocks[#blocks + 1] = "*… 内容较长，双击或按 Enter 查看完整详情*"
+		end
+	end
+
+	return ui.node("md", { text = table.concat(blocks, "\n\n") })
+end
+
+local function build_pin_pending_btn(state: PanelState): Node
+	return ui.button("未完成置顶", {
+		key = "pin_pending_btn",
+		icon = "pin",
+		variant = if state.pin_pending then "primary" else "quiet",
+		size = "sm",
+		title = if state.pin_pending
+			then "已开启未完成置顶，可与时间排序叠加（点击关闭，快捷键 t）"
+			else "点击开启未完成置顶，可与时间排序叠加（快捷键 t）",
+		actions = { click = "toggle_pin_pending" },
+	})
+end
 local function build_item_row(
 	state: PanelState,
 	tab_key: string,
@@ -1397,7 +1521,6 @@ local function build_item_row(
 			gap = "xs",
 			align = "center",
 			role = "todo-meta-pill",
-			title = short_preview(item.detail, 140),
 		}, {
 			ui.node("icon", { name = "note", tone = "muted" }),
 			ui.text({ ui.span("详情", "muted") }),
@@ -1409,7 +1532,6 @@ local function build_item_row(
 			gap = "xs",
 			align = "center",
 			role = "todo-meta-pill",
-			title = string.format("含 %d 张图片，按 Enter 查看详情与大图", #item.images),
 		}, {
 			ui.node("icon", { name = "image", tone = "accent" }),
 			ui.text({ ui.span(tostring(#item.images), "muted num") }),
@@ -1429,19 +1551,30 @@ local function build_item_row(
 		}, meta_nodes)
 	end
 
+	local extra_meta = if show_tab_chip and opts and opts.tab_label then "来自 " .. opts.tab_label else nil
+	local hc = build_item_hovercard(
+		item.title,
+		item.detail,
+		#item.images,
+		item.done,
+		item.priority,
+		item.created_at,
+		extra_meta
+	)
+
 	local text_box = ui.node("col", {
 		key = "label",
 		grow = 1,
 		gap = "xs",
 		role = "todo-item-label",
 		title = "单击选中 · 双击或按 Enter 查看详情",
+		hovercard = hc,
 		actions = {
 			click = "select=" .. ref,
 			dblclick = "open_detail=" .. ref,
 			menu = menu_items,
 		},
 	}, label_col_children)
-
 	local trailing: { Node } = {}
 	if item.priority == "high" and not item.done then
 		trailing[#trailing + 1] = with(ui.badge("紧急", "error"), {
@@ -1487,6 +1620,7 @@ local function build_item_row(
 
 	return ui.node("row", {
 		key = "item_" .. tab_key .. "_" .. item.id,
+		motionKey = ref,
 		gap = "sm",
 		align = "center",
 		role = row_role,
@@ -1531,14 +1665,15 @@ local function render_tab_view(state: PanelState, cur_meta: store.TabMeta?): { N
 		tab_head_children[#tab_head_children + 1] = ui.text({ ui.span(subtitle, "muted mono") })
 	end
 
+	parts[#parts + 1] = ui.node("col", { key = "tab_head", gap = "xs" }, tab_head_children)
+
 	parts[#parts + 1] = ui.node("row", {
 		key = "toolbar",
 		justify = "between",
 		align = "center",
-		gap = "sm",
+		gap = "xs",
 		wrap = true,
 	}, {
-		ui.node("col", { key = "tab_head", gap = "xs", grow = 1 }, tab_head_children),
 		ui.node("tabs", {
 			key = "filter_tabs",
 			variant = "segmented",
@@ -1549,8 +1684,20 @@ local function render_tab_view(state: PanelState, cur_meta: store.TabMeta?): { N
 				{ id = "done", label = "已完成" },
 			},
 		}),
+		ui.node("row", { key = "sort_controls", gap = "xs", align = "center", wrap = true }, {
+			ui.node("tabs", {
+				key = "tab_sort_tabs",
+				variant = "segmented",
+				active = state.tab_sort,
+				items = {
+					{ id = "manual", label = "默认" },
+					{ id = "created_desc", label = "最新" },
+					{ id = "created_asc", label = "最早" },
+				},
+			}),
+			build_pin_pending_btn(state),
+		}),
 	})
-
 	if total > 0 then
 		parts[#parts + 1] = with(
 			ui.meter(done / total, {
@@ -1595,9 +1742,15 @@ local function render_tab_view(state: PanelState, cur_meta: store.TabMeta?): { N
 	local rows: { Node } = {}
 	local tab_id = if cur_meta then cur_meta.tab_id else store.parse_tab_id(state.tab_key)
 	local is_open = if cur_meta then cur_meta.open else true
-	for _, item in items do
+	local ordered = store.sort_items(items, state.tab_sort, state.pin_pending)
+	local show_time = state.tab_sort ~= "manual"
+	local allow_reorder = state.tab_sort == "manual"
+	for _, item in ordered do
 		if item_matches_filter(item, state.filter) then
-			rows[#rows + 1] = build_item_row(state, state.tab_key, item, tab_id, is_open)
+			rows[#rows + 1] = build_item_row(state, state.tab_key, item, tab_id, is_open, {
+				show_time = show_time,
+				allow_reorder = allow_reorder,
+			})
 		end
 	end
 
@@ -1619,7 +1772,7 @@ local function render_tab_view(state: PanelState, cur_meta: store.TabMeta?): { N
 		})
 	else
 		parts[#parts + 1] = ui.node("card", { key = "list_card", role = "todo-card" }, {
-			ui.node("col", { key = "items", gap = "xs" }, rows),
+			ui.node("col", { key = "items", gap = "xs", transition = "layout" }, rows),
 		})
 	end
 
@@ -1658,12 +1811,12 @@ end
 local function build_group_card(state: PanelState, grp: TabSummary): Node?
 	local rows: { Node } = {}
 	local tab_id = if grp.meta then grp.meta.tab_id else store.parse_tab_id(grp.key)
-	for _, item in grp.items do
+	local ordered = store.sort_items(grp.items, "manual", state.pin_pending)
+	for _, item in ordered do
 		if item_matches_filter(item, state.filter) then
 			rows[#rows + 1] = build_item_row(state, grp.key, item, tab_id, grp.open)
 		end
 	end
-
 	if #rows == 0 and state.filter ~= "all" then
 		return nil
 	end
@@ -1744,7 +1897,7 @@ local function build_group_card(state: PanelState, grp: TabSummary): Node?
 	end
 
 	if #rows > 0 then
-		body_children[#body_children + 1] = ui.node("col", { key = "grp_items", gap = "xs" }, rows)
+		body_children[#body_children + 1] = ui.node("col", { key = "grp_items", gap = "xs", transition = "layout" }, rows)
 	else
 		body_children[#body_children + 1] = ui.text({ ui.span("暂无待办事项", "muted") })
 	end
@@ -1781,6 +1934,7 @@ local function render_all_view(state: PanelState, overview: store.OverviewStats)
 					{ id = "created_asc", label = "最早添加" },
 				},
 			}),
+			build_pin_pending_btn(state),
 			ui.node("tabs", {
 				key = "filter_tabs",
 				variant = "segmented",
@@ -1867,7 +2021,7 @@ local function render_all_view(state: PanelState, overview: store.OverviewStats)
 		end
 	else
 		local order: "asc" | "desc" = if state.all_sort == "created_asc" then "asc" else "desc"
-		local flat = store.flat_items_by_created(overview, order)
+		local flat = store.flat_items_by_created(overview, order, state.pin_pending)
 		local rows: { Node } = {}
 		for _, entry in flat do
 			if item_matches_filter(entry.item, state.filter) then
@@ -1898,7 +2052,7 @@ local function render_all_view(state: PanelState, overview: store.OverviewStats)
 			})
 		else
 			parts[#parts + 1] = ui.node("card", { key = "flat_card", role = "todo-card" }, {
-				ui.node("col", { key = "flat_items", gap = "xs" }, rows),
+				ui.node("col", { key = "flat_items", gap = "xs", transition = "layout" }, rows),
 			})
 		end
 	end
@@ -1992,12 +2146,27 @@ local function build_archived_row(state: PanelState, arch: ArchivedItem): Node
 		meta_nodes[#meta_nodes + 1] = ui.text({ ui.span("归档于 " .. format_time(arch.archived_at), "muted num") })
 	end
 
+	local arch_extra = "来自 " .. arch.origin_tab_label
+	if arch.archived_at > 0 then
+		arch_extra ..= " · 归档于 " .. format_time(arch.archived_at)
+	end
+	local arch_hc = build_item_hovercard(
+		arch.title,
+		arch.detail,
+		#arch.images,
+		arch.done,
+		arch.priority,
+		arch.created_at,
+		arch_extra
+	)
+
 	local text_box = ui.node("col", {
 		key = "label",
 		grow = 1,
 		gap = "xs",
 		role = "todo-item-label",
 		title = "单击选中 · 双击或按 Enter 查看归档详情",
+		hovercard = arch_hc,
 		actions = {
 			click = "select=" .. ref,
 			dblclick = "open_arch_detail=" .. arch.id,
@@ -2681,6 +2850,15 @@ local function next_view_mode(cur: ViewMode): ViewMode
 	return "tab"
 end
 
+local function next_tab_sort_mode(cur: TabSortMode): TabSortMode
+	if cur == "manual" then
+		return "created_desc"
+	elseif cur == "created_desc" then
+		return "created_asc"
+	end
+	return "manual"
+end
+
 local function next_sort_mode(cur: AllSortMode): AllSortMode
 	if cur == "grouped" then
 		return "created_desc"
@@ -2713,10 +2891,19 @@ local panel_def: BlockDef<PanelState> = {
 		local raw_filter = if saved_tbl and type(saved_tbl.filter) == "string" then saved_tbl.filter else "all"
 		local filter: FilterMode = if raw_filter == "pending" or raw_filter == "done" then raw_filter else "all"
 
+		local raw_tab_sort = if saved_tbl and type(saved_tbl.tab_sort) == "string" then saved_tbl.tab_sort else "manual"
+		local tab_sort: TabSortMode = if raw_tab_sort == "created_desc" or raw_tab_sort == "created_asc"
+			then raw_tab_sort
+			else "manual"
+
 		local raw_sort = if saved_tbl and type(saved_tbl.all_sort) == "string" then saved_tbl.all_sort else "grouped"
 		local all_sort: AllSortMode = if raw_sort == "created_desc" or raw_sort == "created_asc"
 			then raw_sort
 			else "grouped"
+
+		local pin_pending = if saved_tbl and type(saved_tbl.pin_pending) == "boolean"
+			then saved_tbl.pin_pending
+			else true
 
 		local state: PanelState = {
 			cx = cx,
@@ -2726,7 +2913,9 @@ local panel_def: BlockDef<PanelState> = {
 			composer_tab_key = nil,
 			view_mode = mode,
 			filter = filter,
+			tab_sort = tab_sort,
 			all_sort = all_sort,
+			pin_pending = pin_pending,
 			selected_ref = nil,
 			focus_id = if mode == "tab" then "dock.composer" else nil,
 			draft_buf = new_buf(""),
@@ -3034,8 +3223,17 @@ local panel_def: BlockDef<PanelState> = {
 		elseif k.name == "3" then
 			state.filter = "done"
 			return true
-		elseif k.name == "s" and state.view_mode == "all" and not k.ctrl and not k.alt and not k.meta then
-			state.all_sort = next_sort_mode(state.all_sort)
+		elseif k.name == "s" and not k.ctrl and not k.alt and not k.meta then
+			if state.view_mode == "tab" then
+				state.tab_sort = next_tab_sort_mode(state.tab_sort)
+				return true
+			elseif state.view_mode == "all" then
+				state.all_sort = next_sort_mode(state.all_sort)
+				return true
+			end
+			return false
+		elseif k.name == "t" and not k.ctrl and not k.alt and not k.meta then
+			state.pin_pending = not state.pin_pending
 			return true
 		elseif k.name == "a" or k.name == "i" or k.name == "n" then
 			set_focus(state, "dock.composer")
@@ -3065,21 +3263,25 @@ local panel_def: BlockDef<PanelState> = {
 			end
 			return false
 		elseif k.shift and k.name == "k" then
-			if state.view_mode == "all" and state.all_sort ~= "grouped" then
+			if (state.view_mode == "tab" and state.tab_sort ~= "manual")
+				or (state.view_mode == "all" and state.all_sort ~= "grouped")
+			then
 				return false
 			end
 			local sel = ensure_selection(state, collect_visible(state))
-			if sel and sel.source == "active" and store.move_item(sel.tab_key, sel.item.id, -1) then
+			if sel and sel.source == "active" and store.move_item(sel.tab_key, sel.item.id, -1, state.pin_pending) then
 				notify_other_panels(cx.pane)
 				return true
 			end
 			return false
 		elseif k.shift and k.name == "j" then
-			if state.view_mode == "all" and state.all_sort ~= "grouped" then
+			if (state.view_mode == "tab" and state.tab_sort ~= "manual")
+				or (state.view_mode == "all" and state.all_sort ~= "grouped")
+			then
 				return false
 			end
 			local sel = ensure_selection(state, collect_visible(state))
-			if sel and sel.source == "active" and store.move_item(sel.tab_key, sel.item.id, 1) then
+			if sel and sel.source == "active" and store.move_item(sel.tab_key, sel.item.id, 1, state.pin_pending) then
 				notify_other_panels(cx.pane)
 				return true
 			end
@@ -3188,6 +3390,11 @@ local panel_def: BlockDef<PanelState> = {
 			then
 				state.filter = ev.item
 			elseif
+				string.sub(id, -14) == ".tab_sort_tabs"
+				and (ev.item == "manual" or ev.item == "created_desc" or ev.item == "created_asc")
+			then
+				state.tab_sort = ev.item
+			elseif
 				string.sub(id, -10) == ".sort_tabs"
 				and (ev.item == "grouped" or ev.item == "created_desc" or ev.item == "created_asc")
 			then
@@ -3264,6 +3471,8 @@ local panel_def: BlockDef<PanelState> = {
 				state.view_mode = "tab"
 			end
 			set_focus(state, "dock.composer", true)
+		elseif act == "toggle_pin_pending" then
+			state.pin_pending = not state.pin_pending
 		elseif act == "reset_target" then
 			state.composer_tab_key = nil
 			set_focus(state, "dock.composer")
@@ -3406,9 +3615,14 @@ local panel_def: BlockDef<PanelState> = {
 				notify_other_panels(cx.pane)
 			end
 		elseif (act == "move_up" or act == "move_down") and type(val) == "string" then
+			if (state.view_mode == "tab" and state.tab_sort ~= "manual")
+				or (state.view_mode == "all" and state.all_sort ~= "grouped")
+			then
+				return
+			end
 			local tk, id = split_ref(val)
 			if tk and id then
-				store.move_item(tk, id, if act == "move_up" then -1 else 1)
+				store.move_item(tk, id, if act == "move_up" then -1 else 1, state.pin_pending)
 				notify_other_panels(cx.pane)
 			end
 		elseif act == "copy_text" and type(val) == "string" then
@@ -3506,7 +3720,9 @@ local panel_def: BlockDef<PanelState> = {
 			tab_key = state.tab_key,
 			view_mode = state.view_mode,
 			filter = state.filter,
+			tab_sort = state.tab_sort,
 			all_sort = state.all_sort,
+			pin_pending = state.pin_pending,
 		}
 	end,
 }
